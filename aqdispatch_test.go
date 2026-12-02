@@ -5,6 +5,7 @@
 package aqdispatch_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -56,6 +57,154 @@ func TestAQ(t *testing.T) {
 }
 func BenchmarkAQ(b *testing.B) {
 	testAQ(b, b.ResetTimer, b.Loop)
+}
+
+// TestAQBLOB checks that the blob (AUX) part of a response arrives intact,
+// whatever its size is. (*Dispatcher).answer used to silently drop the first
+// chunk of blobs bigger than its 1 MiB ReadAtLeast buffer.
+func TestAQBLOB(t *testing.T) {
+	// 100_000: smaller than the ReadAtLeast minimum, stored directly.
+	// 1<<19: exactly the minimum, temp LOB with nothing left to copy.
+	// 3<<20+12345: bigger than the buffer: this used to lose its first chunk.
+	sizes := []int{100_000, 1 << 19, 3<<20 + 12345}
+
+	ctx, closer, db, ex := setupAQ(t, func(ctx context.Context, w io.Writer, task aqdispatch.Task) (io.Reader, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var p struct {
+			URL     string  `json:"url"`
+			Payload payload `json:"payload"`
+		}
+		if err := json.Unmarshal(task.Payload, &p); err != nil {
+			return nil, fmt.Errorf("unmarshal %q: %w", string(task.Payload), err)
+		}
+		size, err := strconv.Atoi(p.URL)
+		if err != nil {
+			return nil, fmt.Errorf("url %q: %w", p.URL, err)
+		}
+		if _, err := fmt.Fprintf(w, `{"ID":%d}`, p.Payload.ID*2+1); err != nil {
+			return nil, err
+		}
+		// The answer blob: ends up in AUX of the response.
+		return bytes.NewReader(blobPattern(size)), nil
+	})
+	defer closer()
+
+	exCtx, exCancel := context.WithCancel(ctx)
+	defer exCancel()
+	go func() {
+		if err := ex.Run(exCtx); err != nil &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Log("Run:", err)
+		}
+	}()
+
+	for _, size := range sizes {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			want := blobPattern(size)
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			id, err := putMsg(ctx, tx, strconv.Itoa(size), "test_blob",
+				payload{ID: size}, 30*time.Second, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+
+			rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
+			defer rcancel()
+			errMsg, got, err := readRespBlob(rctx, db, id, 60*time.Second)
+			if err != nil {
+				t.Fatalf("read response of %q: %+v", id, err)
+			}
+			if errMsg != "" {
+				t.Errorf("unexpected ERRMSG: %q", errMsg)
+			}
+			if !bytes.Equal(got, want) {
+				i := 0
+				for i < len(got) && i < len(want) && got[i] == want[i] {
+					i++
+				}
+				t.Errorf("AUX mismatch: got %d bytes (want %d), first difference at offset %d",
+					len(got), len(want), i)
+			}
+		})
+	}
+}
+
+// blobPattern returns size bytes of a position-dependent pattern, so any
+// dropped or shifted chunk (like the first ReadAtLeast chunk that answer
+// used to discard) shows up in bytes.Equal.
+func blobPattern(size int) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return b
+}
+
+// readRespBlob dequeues the response message with the given correlation ID
+// from the response queue, and returns its ERRMSG and the whole AUX blob.
+func readRespBlob(ctx context.Context, db *sql.DB, refID string, timeout time.Duration) (string, []byte, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	defer conn.Close()
+	var errMsg string
+	var aux []byte
+	q, err := godror.NewQueue(ctx, conn, aqQueueName+"_RESP", aqQueueTypeName+"_RESP")
+	if err != nil {
+		return "", nil, fmt.Errorf("NewQueue: %w", err)
+	}
+	defer q.Close()
+	{
+		opts, err := q.DeqOptions()
+		if err != nil {
+			return "", nil, err
+		}
+		opts.Mode = godror.DeqRemove
+		opts.Navigation = godror.NavFirst
+		opts.Correlation = refID
+		opts.Wait = timeout
+		if err := q.SetDeqOptions(opts); err != nil {
+			return "", nil, err
+		}
+	}
+	msgs := make([]godror.Message, 1)
+	if n, err := q.Dequeue(msgs); err != nil {
+		return "", nil, fmt.Errorf("dequeue %q: %w", refID, err)
+	} else if n == 0 {
+		return "", nil, fmt.Errorf("no response for %q", refID)
+	}
+	msg := msgs[0]
+	if msg.Object == nil {
+		return "", nil, fmt.Errorf("no payload object in response for %q", refID)
+	}
+	defer msg.Object.Close()
+
+	var data godror.Data
+	if err := msg.Object.GetAttribute(&data, "ERRMSG"); err != nil {
+		return "", nil, fmt.Errorf("get ERRMSG: %w", err)
+	}
+	errMsg = string(data.GetBytes())
+	if err := msg.Object.GetAttribute(&data, "AUX"); err != nil {
+		return "", nil, fmt.Errorf("get AUX: %w", err)
+	}
+	lob := data.GetLob()
+	if lob == nil {
+		return "", nil, fmt.Errorf("AUX is NULL for %q", refID)
+	}
+	if aux, err = io.ReadAll(lob); err != nil {
+		return "", nil, fmt.Errorf("read AUX: %w", err)
+	}
+	return errMsg, aux, nil
 }
 
 type payload struct{ ID int }

@@ -29,10 +29,6 @@ import (
 	"github.com/nsqio/go-diskqueue"
 )
 
-//go:generate go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-//go:generate protoc --proto_path=pb --go_out=pb -I../../../ --go_opt=paths=source_relative pb/task.proto
-//go:generate sed -i -e "/\"github.com\\/golang\\/protobuf\\/ptypes\\/timestamp\"/ s,\".*\",\"google.golang.org/protobuf/types/known/timestamppb\"," pb/task.pb.go
-
 // Config of the Dispatcher.
 type Config struct {
 
@@ -163,6 +159,8 @@ func New(
 		datas:   make(chan *godror.Data, conf.Concurrency),
 		buffers: make(chan *bytes.Buffer, conf.Concurrency),
 		deqMsgs: make([]godror.Message, conf.Concurrency),
+
+		parseFails: make(map[[16]byte]uint8),
 	}
 
 	ctx := context.Background()
@@ -322,7 +320,6 @@ func (di *Dispatcher) Run(ctx context.Context) error {
 // If Concurrency allows, calls the do function given in New,
 // and sends the answer as PAYLOAD of what that writes as response.
 type Dispatcher struct {
-	putConn                  godror.Conn
 	putObjects               chan *godror.Object
 	getQ, putQ, rmQ          *connQueue
 	ins                      map[string]chanGateQ
@@ -337,6 +334,12 @@ type Dispatcher struct {
 	consumerCtx              context.Context
 	consumerGrp              *errgroup.Group
 	getQHasBlob, putQHasBlob bool
+
+	// parseFails counts consecutive parse failures per message, keyed by
+	// MsgID, guarded by mu. A message failing maxParseFails times in a row
+	// is dead-lettered (answered with the error and removed), so a poison
+	// message cannot block the queue forever.
+	parseFails map[[16]byte]uint8
 }
 
 type chanGateQ struct {
@@ -400,7 +403,6 @@ func (di *Dispatcher) Close() error {
 	di.ins, di.putObjects = nil, nil
 	getQ, putQ, rmQ := di.getQ, di.putQ, di.rmQ
 	di.getQ, di.putQ, di.rmQ = nil, nil, nil
-	di.putConn = nil
 	for _, c := range ins {
 		if c.ch != nil {
 			close(c.ch)
@@ -442,6 +444,13 @@ var (
 	errContinue      = errors.New("continue")
 )
 
+// maxParseFails is the number of consecutive parse failures after which a
+// message is dead-lettered: the parse error is sent as the answer's ERRMSG
+// (when there's a response queue) and the message is removed from the input
+// queue. A poison message would otherwise be re-dequeued forever, as getQ
+// browses and removal happens only on success.
+const maxParseFails = 3
+
 // batch process at most Config.Concurrency number of messages: wait at max Config.Timeout,
 // then for each message, decode it, send to the named channel if possible,
 // otherwise save it to a specific diskqueue.
@@ -467,19 +476,70 @@ func (di *Dispatcher) batch(ctx context.Context) error {
 	var b []byte
 	var firstErr error
 	delMsgs := make([]godror.Message, 1)
+	remove := func(msg *godror.Message) error {
+		rOpts.MsgID = append(rOpts.MsgID[:0], msg.MsgID[:]...)
+		conf.Debug("rm", "msgID", rOpts.MsgID)
+		if n, err := di.rmQ.DequeueWithOptions(delMsgs, &rOpts); err != nil {
+			return fmt.Errorf("rm Dequeue %v: %w", msg.MsgID, err)
+		} else if n == 0 {
+			conf.Warn("remove failed", "msgID", msg.MsgID)
+		}
+		return nil
+	}
+	// deadLetter answers the parse error to the requester (if there's a
+	// response queue) and removes the message from the input queue.
+	deadLetter := func(msg *godror.Message, task Task, perr error) {
+		refID := task.RefID // parse fills RefID from Correlation/MsgID before it can fail
+		if refID == "" {
+			refID = fmt.Sprintf("%X", msg.MsgID[:])
+		}
+		conf.Error("dead-letter",
+			"msgID", msg.MsgID, "refID", refID, "correlation", msg.Correlation,
+			"enqueued", msg.Enqueued, "error", perr)
+		if !di.putQ.IsZero() {
+			if err := di.answer(refID, nil, nil, fmt.Errorf("parse: %w", perr)); err != nil {
+				conf.Error("dead-letter answer", "refID", refID, "error", err)
+			}
+		}
+		if err := remove(msg); err != nil {
+			conf.Error("dead-letter remove", "msgID", msg.MsgID, "error", err)
+		}
+	}
 	one := func(ctx context.Context, msg *godror.Message) error {
 		var task Task
 		// The messages are tightly coupled with the queue,
 		// so we must parse them sequentially.
 		err := di.parse(ctx, &task, msg)
 		if err != nil {
-			conf.Warn("parse", "error", err)
-			if errors.Is(err, ErrEmpty) {
-				return fmt.Errorf("%w: %w", errContinue, err)
+			if ctx.Err() != nil {
+				// shutting down: leave the message in the queue
+				return ctx.Err()
 			}
-			return fmt.Errorf("%w: parse: %w", errContinue, err)
-		} else if task.IsZero() {
-			panic("zero task no error")
+			di.mu.Lock()
+			fails := di.parseFails[msg.MsgID] + 1
+			if fails < maxParseFails {
+				di.parseFails[msg.MsgID] = fails
+				di.mu.Unlock()
+				// possibly transient (e.g. LOB read error): leave it in
+				// the queue and try again in the next batch
+				conf.Warn("parse", "error", err, "attempt", int(fails))
+				return fmt.Errorf("%w: parse: %w", errContinue, err)
+			}
+			delete(di.parseFails, msg.MsgID)
+			di.mu.Unlock()
+			// deterministic failure: dead-letter and remove, so it cannot
+			// block the messages behind it forever
+			deadLetter(msg, task, err)
+			return errContinue
+		}
+		di.mu.Lock()
+		delete(di.parseFails, msg.MsgID)
+		di.mu.Unlock()
+		if task.IsZero() {
+			// cannot happen: parse returns ErrEmpty for empty tasks.
+			// Still, never panic on a data condition.
+			deadLetter(msg, task, ErrEmpty)
+			return errContinue
 		}
 		conf.Debug("parsed", "task", task)
 
@@ -518,14 +578,7 @@ func (di *Dispatcher) batch(ctx context.Context) error {
 		}
 
 		// remove successfully processed message from queue
-		rOpts.MsgID = append(rOpts.MsgID[:0], msg.MsgID[:]...)
-		conf.Debug("rm", "msgID", rOpts.MsgID)
-		if n, err := di.rmQ.DequeueWithOptions(delMsgs, &rOpts); err != nil {
-			return fmt.Errorf("rm Dequeue %v: %w", msg.MsgID, err)
-		} else if n == 0 {
-			conf.Warn("remove failed", "msgID", msg.MsgID)
-		}
-		return nil
+		return remove(msg)
 	}
 
 	for i := range msgs {
@@ -545,9 +598,6 @@ func (di *Dispatcher) batch(ctx context.Context) error {
 					lvl = slog.LevelWarn
 				}
 				conf.Log(ctx, lvl, "one", "error", err)
-				if lvl != slog.LevelError {
-					err = nil
-				}
 			}
 			return err
 		}(); err != nil {
@@ -914,18 +964,25 @@ Loop:
 	if di.putQHasBlob && blob != nil {
 		b := make([]byte, 1<<20)
 		if n, err := io.ReadAtLeast(blob, b, 1<<19); n != 0 {
-			if err != nil { // this is all
+			if err != nil {
+				if !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+					return fmt.Errorf("read blob: %w", err)
+				}
+				// this is all
 				if err = obj.Set(di.conf.ResponseKeyBlob, b[:n]); err != nil {
 					return fmt.Errorf("set %s: %w", di.conf.ResponseKeyBlob, err)
 				}
-			} else {
-				lob, err := di.putConn.NewTempLob(false)
+			} else if err := godror.Raw(di.consumerCtx, di.putQ.Cx, func(conn godror.Conn) error {
+				lob, err := conn.NewTempLob(false)
 				if err != nil {
 					obj.Close()
 					return fmt.Errorf("create temp lob: %w", err)
 				}
 				defer lob.Close()
-				if _, err := io.Copy(io.NewOffsetWriter(lob, 0), blob); err != nil {
+				if n, err = lob.WriteAt(b[:n], 0); err != nil {
+					return fmt.Errorf("write temp lob: %w", err)
+				}
+				if _, err := io.Copy(io.NewOffsetWriter(lob, int64(n)), blob); err != nil {
 					obj.Close()
 					return fmt.Errorf("write temp lob: %w", err)
 				}
@@ -933,6 +990,9 @@ Loop:
 					obj.Close()
 					return fmt.Errorf("set %s: %w", di.conf.ResponseKeyBlob, err)
 				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 	}
