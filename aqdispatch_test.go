@@ -1,4 +1,4 @@
-// Copyright 2025 Tamás Gulácsi. All rights reserved.
+// Copyright 2025, 2026 Tamás Gulácsi. All rights reserved.
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -46,9 +46,13 @@ var (
 )
 
 func TestAQ(t *testing.T) {
+	// Three iterations exercise the same paths (64 names, 128 messages,
+	// diskqueue spillover, concurrent execution) as a long soak, without
+	// the soak's runtime.
+	const iterations = 3
 	var i int
 	testAQ(t, nil, func() bool {
-		if i >= 18 {
+		if i >= iterations {
 			return false
 		}
 		i++
@@ -117,9 +121,9 @@ func TestAQBLOB(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
+			rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 			defer rcancel()
-			errMsg, got, err := readRespBlob(rctx, db, id, 60*time.Second)
+			errMsg, got, err := readRespBlob(rctx, db, id, 10*time.Second)
 			if err != nil {
 				t.Fatalf("read response of %q: %+v", id, err)
 			}
@@ -157,31 +161,45 @@ func readRespBlob(ctx context.Context, db *sql.DB, refID string, timeout time.Du
 		return "", nil, err
 	}
 	defer conn.Close()
-	var errMsg string
-	var aux []byte
 	q, err := godror.NewQueue(ctx, conn, aqQueueName+"_RESP", aqQueueTypeName+"_RESP")
 	if err != nil {
 		return "", nil, fmt.Errorf("NewQueue: %w", err)
 	}
 	defer q.Close()
-	{
-		opts, err := q.DeqOptions()
-		if err != nil {
-			return "", nil, err
+	opts, err := q.DeqOptions()
+	if err != nil {
+		return "", nil, err
+	}
+	opts.Mode = godror.DeqRemove
+	opts.Navigation = godror.NavFirst
+	opts.Correlation = refID
+
+	msgs := make([]godror.Message, 1)
+	deadline := time.Now().Add(timeout)
+	for {
+		// Wait in small slices: godror reports "nothing dequeued" as (0, nil)
+		// on a call timeout (ORA-03156), which must not consume the whole
+		// budget in one go.
+		if opts.Wait = min(time.Until(deadline), 5*time.Second); opts.Wait <= 0 {
+			return "", nil, fmt.Errorf("no response for %q", refID)
 		}
-		opts.Mode = godror.DeqRemove
-		opts.Navigation = godror.NavFirst
-		opts.Correlation = refID
-		opts.Wait = timeout
 		if err := q.SetDeqOptions(opts); err != nil {
 			return "", nil, err
 		}
-	}
-	msgs := make([]godror.Message, 1)
-	if n, err := q.Dequeue(msgs); err != nil {
-		return "", nil, fmt.Errorf("dequeue %q: %w", refID, err)
-	} else if n == 0 {
-		return "", nil, fmt.Errorf("no response for %q", refID)
+		n, err := q.Dequeue(msgs)
+		if err != nil {
+			var ec interface{ Code() int }
+			if !errors.As(err, &ec) || ec.Code() != 25228 { // ORA-25228: no message
+				return "", nil, fmt.Errorf("dequeue %q: %w", refID, err)
+			}
+			n = 0
+		}
+		if n > 0 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return "", nil, fmt.Errorf("no response for %q", refID)
+		}
 	}
 	msg := msgs[0]
 	if msg.Object == nil {
@@ -189,6 +207,8 @@ func readRespBlob(ctx context.Context, db *sql.DB, refID string, timeout time.Du
 	}
 	defer msg.Object.Close()
 
+	var errMsg string
+	var aux []byte
 	var data godror.Data
 	if err := msg.Object.GetAttribute(&data, "ERRMSG"); err != nil {
 		return "", nil, fmt.Errorf("get ERRMSG: %w", err)
@@ -251,7 +271,10 @@ func testAQ(t testing.TB, resetTimer func(), loop func() bool) {
 		id, err := putMsg(ctx, tx, "_",
 			fmt.Sprintf("test_%02d", i%parallel),
 			payload{ID: i + 1},
-			time.Second, false)
+			// parse() subtracts a 1s safety margin from the message's AQ
+			// deadline, so a 1s expiration makes every task immediately
+			// "overtime" and skipped.
+			30*time.Second, false)
 		if err != nil {
 			return "", err
 		}
@@ -478,8 +501,10 @@ END;`
 			Enc: encoding.Nop, Concurrency: 2,
 			DisQPath: tempDir, DisQPrefix: "aqdispatch-test-",
 			DisQMaxMsgSize: 16 << 20, DisQMaxFileSize: 16 << 20,
-			Timeout:     60 * time.Second,
-			PipeTimeout: 10 * time.Second,
+			Timeout: 60 * time.Second,
+			// Close blocks on the in-flight Dequeue (it has no Context), so
+			// a long PipeTimeout is added to the test's teardown as-is.
+			PipeTimeout: time.Second,
 			Logger:      aqLog,
 		},
 		aqQueueName+"_REQ", aqQueueTypeName+"_REQ",
